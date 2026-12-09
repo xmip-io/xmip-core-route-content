@@ -32,8 +32,8 @@
 //! A route technology does not decide anything: it reads.
 
 use message::Message;
-use path::{CompiledPath, Content, Namespaces, Path, PathEngine};
-use route::{Reading, Source};
+use path::{CompiledPath, Content, Namespaces, Path, PathEngine, PathLanguage};
+use route::{Reading, ReadingError, Source};
 
 /// The manifest leaf and the prefix a property carries.
 pub const TECHNOLOGY: &str = "content";
@@ -60,16 +60,23 @@ impl ContentSource {
     /// made, which `xmip-service` hands the node it starts and a reader that
     /// predicts a node's routes calls alike (ADR-0046, amendment 2026-11-11).
     #[must_use]
-    #[allow(
-        unused_mut,
-        clippy::vec_init_then_push,
-        reason = "each push is a feature this build may leave out"
-    )]
     pub fn linked() -> Self {
-        let mut languages: Vec<Box<dyn path::PathLanguage>> = Vec::new();
+        // Each language a feature links chains on here; a build without one
+        // leaves the chain empty.
+        let languages = std::iter::empty::<Box<dyn PathLanguage>>();
         #[cfg(feature = "edi")]
-        languages.push(Box::new(path_edi::EdiLanguage));
-        Self::new(PathEngine::new(languages), Namespaces::new())
+        let languages = languages.chain([Box::new(path_edi::EdiLanguage) as Box<dyn PathLanguage>]);
+        Self::new(PathEngine::new(languages.collect()), Namespaces::new())
+    }
+}
+
+/// The namespaces it binds: the engine's languages have no words of their
+/// own.
+impl std::fmt::Debug for ContentSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentSource")
+            .field("namespaces", &self.namespaces)
+            .finish_non_exhaustive()
     }
 }
 
@@ -78,17 +85,21 @@ impl Source for ContentSource {
         TECHNOLOGY
     }
 
-    fn compile(&self, name: &str) -> Result<Box<dyn Reading>, String> {
+    fn compile(&self, name: &str) -> Result<Box<dyn Reading>, ReadingError> {
         let Some((language, expression)) = name.split_once(':') else {
-            return Err("a property is content:<language>:<expression>".to_string());
+            return Err(ReadingError::new(
+                "a property is content:<language>:<expression>",
+            ));
         };
         if expression.is_empty() {
-            return Err("an expression is needed after the language".to_string());
+            return Err(ReadingError::new(
+                "an expression is needed after the language",
+            ));
         }
         let path = self
             .engine
             .compile(&Path::new(language, expression).with_namespaces(self.namespaces.clone()))
-            .map_err(|refused| refused.message)?;
+            .map_err(|refused| ReadingError::new(refused.message))?;
         Ok(Box::new(Compiled(path)))
     }
 
@@ -101,11 +112,18 @@ impl Source for ContentSource {
 struct Compiled(CompiledPath);
 
 impl Reading for Compiled {
-    fn read(&self, _: &Message, content: Option<&Content<'_>>) -> Result<Option<String>, String> {
+    fn read(
+        &self,
+        _: &Message,
+        content: Option<&Content<'_>>,
+    ) -> Result<Option<String>, ReadingError> {
         let Some(content) = content else {
             return Ok(None);
         };
-        let found = self.0.read(content).map_err(|refused| refused.message)?;
+        let found = self
+            .0
+            .read(content)
+            .map_err(|refused| ReadingError::new(refused.message))?;
         route::routable(&self.0.path().expression, found.as_ref())
     }
 }
@@ -116,7 +134,7 @@ mod tests {
     use context::MessageContext;
     use contract::ContractError;
     use message::{MessageSection, MessageTreatment};
-    use path::{CompiledExpression, Form, PathLanguage, Rewriting};
+    use path::{CompiledExpression, Form, Rewriting};
     use path_dot::DotLanguage;
     use path_jsonpath::JsonPathLanguage;
     use route::{Gathering, Promoted, SourceError};
@@ -188,17 +206,22 @@ mod tests {
         let subscriptions = [route::Subscription::new(
             "orders",
             route::Subscriber::SendPort("Orders".to_string()),
-            expression::Expression::parse("\"content:dot:order.id\" = 'A-1'").expect("compiles"),
+            expression::Expression::parse("\"content:dot:order.id\" = 'A-1'")
+                .expect("the filter should compile"),
         )];
         let gathering = Gathering::of(&[&source], &subscriptions);
         let order = message(ORDER);
 
-        let small = gathering.promote(&order).expect("read");
+        let small = gathering
+            .promote(&order)
+            .expect("the message should be readable");
         assert_eq!(small.get("content:dot:order.id"), Some("A-1"));
         let matched = route::publish(&small, &subscriptions);
         assert_eq!(matched.declines(), Vec::<(&str, &str)>::new(), "matched");
 
-        let large = gathering.promote_large(&order).expect("nothing refused");
+        let large = gathering
+            .promote_large(&order)
+            .expect("nothing should be refused");
         assert_eq!(large.get("content:dot:order.id"), None);
         let routing = route::publish(&large, &subscriptions);
         let declines = routing.declines();
@@ -214,39 +237,51 @@ mod tests {
 
     #[test]
     fn a_dot_selector_and_a_jsonpath_query_read_the_same_scalar_as_text() {
-        assert_eq!(read("dot:order.id").expect("text"), Some("A-1".into()));
         assert_eq!(
-            read("dot:order.total").expect("integer"),
+            read("dot:order.id").expect("the text should read"),
+            Some("A-1".into())
+        );
+        assert_eq!(
+            read("dot:order.total").expect("the integer should read"),
             Some("1500".into())
         );
         assert_eq!(
-            read("dot:order.weight").expect("decimal"),
+            read("dot:order.weight").expect("the decimal should read"),
             Some("2.5".into())
         );
         assert_eq!(
-            read("dot:order.paid").expect("boolean"),
+            read("dot:order.paid").expect("the boolean should read"),
             Some("false".into())
         );
         assert_eq!(
-            read("dot:order.lines[1].sku").expect("ordinal"),
+            read("dot:order.lines[1].sku").expect("the ordinal should read"),
             Some("Y".into())
         );
 
         assert_eq!(
-            read("jsonpath:$.order.id").expect("text"),
+            read("jsonpath:$.order.id").expect("the text should read"),
             Some("A-1".into())
         );
         assert_eq!(
-            read("jsonpath:$.order.lines[?@.sku == 'Y'].sku").expect("filter"),
+            read("jsonpath:$.order.lines[?@.sku == 'Y'].sku").expect("the filter should read"),
             Some("Y".into())
         );
     }
 
     #[test]
     fn a_null_an_absent_place_and_a_message_without_content_promote_nothing() {
-        assert_eq!(read("dot:order.note").expect("null"), None);
-        assert_eq!(read("dot:order.missing").expect("absent"), None);
-        assert_eq!(read("jsonpath:$.order.missing").expect("absent"), None);
+        assert_eq!(
+            read("dot:order.note").expect("a null should read as none"),
+            None
+        );
+        assert_eq!(
+            read("dot:order.missing").expect("an absent field should read as none"),
+            None
+        );
+        assert_eq!(
+            read("jsonpath:$.order.missing").expect("an absent field should read as none"),
+            None
+        );
 
         let empty = Message::received(
             MessageId::new(2),
@@ -254,12 +289,15 @@ mod tests {
             MessageContext::new(),
             MessageTreatment::default(),
         );
-        assert_eq!(read_from(&empty, "dot:order.id").expect("no content"), None);
+        assert_eq!(
+            read_from(&empty, "dot:order.id").expect("no content should read as none"),
+            None
+        );
     }
 
     #[test]
     fn an_unloaded_language_a_bad_property_and_content_that_is_not_a_value_are_refused() {
-        let language = read("xpath:/order/id").expect_err("no xpath");
+        let language = read("xpath:/order/id").expect_err("xpath should be refused");
         assert_eq!(language.technology, "content");
         assert!(
             language.reason.contains("the languages are dot, jsonpath"),
@@ -267,15 +305,16 @@ mod tests {
             language.reason
         );
 
-        let shape = read("order.id").expect_err("no language");
+        let shape = read("order.id").expect_err("a path without a language should be refused");
         assert!(shape.reason.contains("content:<language>:<expression>"));
         assert!(read("dot:").is_err());
         assert!(read("dot:lines[").is_err(), "refused as it compiles");
 
-        let not_scalar = read("dot:order.lines").expect_err("an array");
+        let not_scalar = read("dot:order.lines").expect_err("an array should be refused");
         assert!(not_scalar.reason.contains("not a scalar"));
 
-        let broken = read_from(&message(b"{not json"), "dot:order.id").expect_err("not JSON");
+        let broken = read_from(&message(b"{not json"), "dot:order.id")
+            .expect_err("text that is not JSON should be refused");
         assert!(broken.reason.contains("not valid JSON"));
     }
 
@@ -329,8 +368,11 @@ mod tests {
         let refused = source
             .compile("length:a")
             .map(drop)
-            .expect_err("length has none");
-        assert_eq!(refused, "length has no namespaces, and the path binds o");
+            .expect_err("length should be refused, having no namespaces");
+        assert_eq!(
+            refused.message,
+            "length has no namespaces, and the path binds o"
+        );
     }
 
     #[test]
@@ -343,7 +385,9 @@ mod tests {
         );
         let order = message(ORDER);
         for _ in 0..100 {
-            let promoted = gathering.promote(&order).expect("readable");
+            let promoted = gathering
+                .promote(&order)
+                .expect("the message should be readable");
             assert_eq!(promoted.len(), 3);
         }
         assert_eq!(PARSED.load(Ordering::Relaxed), 100, "once per Message");
@@ -357,13 +401,13 @@ mod tests {
             &message(ORDER),
             &["content:dot:order.total", "content:jsonpath:$.order.note"],
         )
-        .expect("readable");
+        .expect("the message should be readable");
 
         assert_eq!(promoted.get("content:dot:order.total"), Some("1500"));
         assert_eq!(promoted.get("content:jsonpath:$.order.note"), None);
         assert!(
             expression::Expression::parse("\"content:dot:order.total\" > 1000")
-                .expect("compiles")
+                .expect("the filter should compile")
                 .evaluate(&promoted)
                 .holds()
         );
@@ -391,7 +435,9 @@ UNH+1+ORDERS:D:24A:UN'BGM+220+PO-1+9'UNT+3+1'UNZ+1+1'";
         let source = ContentSource::linked();
         let sources: [&dyn Source; 1] = [&source];
         let gathering = Gathering::new(&sources, &["content:edi:UNH/2/1", "content:edi:UNB/3/1"]);
-        let promoted = gathering.promote(&message(ORDERS)).expect("readable");
+        let promoted = gathering
+            .promote(&message(ORDERS))
+            .expect("the message should be readable");
         assert_eq!(promoted.get("content:edi:UNH/2/1"), Some("ORDERS"));
         assert_eq!(promoted.get("content:edi:UNB/3/1"), Some("SYSTEM-TEST"));
     }
